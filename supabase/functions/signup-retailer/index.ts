@@ -40,6 +40,24 @@ const sha256Hex = async (input: string): Promise<string> => {
     .join('')
 }
 
+// Undo a partially-created signup so a retry with the same email works.
+// Deleting the public.users row cascades to profiles and retailers.
+// deno-lint-ignore no-explicit-any
+const rollbackSignup = async (admin: any, userId: string, applicationId: string) => {
+  const steps: Array<[string, () => PromiseLike<unknown>]> = [
+    ['users row', () => admin.from('users').delete().eq('id', userId)],
+    ['application', () => admin.from('retailer_applications').delete().eq('id', applicationId)],
+    ['auth user', () => admin.auth.admin.deleteUser(userId)],
+  ]
+  for (const [label, run] of steps) {
+    try {
+      await run()
+    } catch (e) {
+      console.error(`Rollback failed (${label}):`, e)
+    }
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
@@ -217,19 +235,41 @@ Deno.serve(async (req) => {
 
     console.log(`Inserted retailer application: ${applicationRow.id}`)
 
-    // Step 3: Ensure user record exists
+    // Step 3: Ensure user record exists.
+    // usernames are UNIQUE, so the bare email prefix collides for shared
+    // inboxes (hello@, info@, ...). Keep any username the row already has,
+    // otherwise ask the DB for a free one based on the shop name — the same
+    // suggest_username() the auth trigger uses ("cult-edit", "cult-edit-2").
+    const { data: existingUserRow } = await supabaseAdmin
+      .from('users')
+      .select('username')
+      .eq('id', userId)
+      .maybeSingle()
+
+    let username: string | null = existingUserRow?.username ?? null
+    if (!username) {
+      const { data: suggested, error: suggestError } = await supabaseAdmin
+        .rpc('suggest_username', { p_name: storeName, p_email: email })
+      username = !suggestError && suggested
+        ? suggested
+        : `${email.split('@')[0]}-${crypto.randomUUID().slice(0, 4)}`
+    }
+
     const { error: userUpsertError } = await supabaseAdmin
       .from('users')
       .upsert({
         id: userId,
         email: email,
-        username: email.split('@')[0],
+        username: username,
         role: 'retailer',
         password_hash: 'managed_by_supabase_auth',
       }, { onConflict: 'id' })
 
     if (userUpsertError) {
       console.error('Error upserting user record:', userUpsertError)
+      // Roll back so the applicant can retry with the same email instead of
+      // hitting account_exists with a half-built account.
+      await rollbackSignup(supabaseAdmin, userId, applicationRow.id)
       return new Response(
         JSON.stringify({ error: `Failed to create user record: ${userUpsertError.message}` }),
         { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -274,6 +314,7 @@ Deno.serve(async (req) => {
 
     if (retailerUpsertError) {
       console.error('Error creating retailer record:', retailerUpsertError)
+      await rollbackSignup(supabaseAdmin, userId, applicationRow.id)
       return new Response(
         JSON.stringify({ error: `Failed to create retailer record: ${retailerUpsertError.message}` }),
         { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
